@@ -1,10 +1,17 @@
 const std = @import("std");
-const nodes = 8;
+const nw = @import("network.zig");
+const nodes = nw.nodes;
+var net: nw.Network = undefined;
+const max_payload = 65536 / 200;
+fn size(id: usize) usize {
+    return 200 + std.hash.Wyhash.hash(42, std.mem.asBytes(&id)) % 401;
+}
+
 const seconds = 20;
 const end = seconds * 1000;
-const limit = 800;
+const limit = nw.limit;
 const batch = 64;
-const max_tx = seconds * 1600;
+const max_tx = nw.max_tx;
 const Blocks = std.StaticBitSet(limit);
 const Transactions = std.StaticBitSet(max_tx);
 
@@ -20,6 +27,7 @@ const Trace = struct {
     proposals: [limit]Proposal,
     n: usize,
     local: [nodes]Transactions = @splat(.empty),
+    origins: [max_tx]usize,
     arrivals: [nodes][max_tx]u32,
     offered: usize,
 
@@ -43,6 +51,7 @@ const Trace = struct {
         for (0..t.offered) |id| {
             const origin = rng.draw(nodes);
             t.local[origin].set(id);
+            t.origins[id] = origin;
             for (&t.arrivals, 0..) |*pool, j| {
                 const lag = rng.draw(41);
                 pool[id] = @intCast(id * 1000 / rate + if (j == origin) @as(usize, 0) else lag);
@@ -55,10 +64,10 @@ const Block = struct {
     parents: Blocks,
     height: usize,
     included: Transactions,
-    payload: [batch]usize,
+    payload: [max_payload]usize,
     len: usize,
 };
-const Result = struct { blocks: usize, duplicates: usize, unique: usize, common: usize, drain: usize };
+const Result = struct { blocks: usize, duplicates: usize, unique: usize, common: usize, drain: usize, body: usize, wire: usize };
 const Ledger = struct {
     blocks: [limit]Block,
 
@@ -78,10 +87,43 @@ const Ledger = struct {
     }
 
     fn run(l: *Ledger, t: *const Trace, dag: bool, priority: bool) Result {
-        var finish: usize = end;
+        return l.simulate(t, dag, priority, null);
+    }
+    fn refresh(l: *Ledger, node: usize, n: usize, until: usize) void {
+        net.receive(node, until);
+        for (l.blocks[0..n], 0..) |*b, i| {
+            var at: usize = net.block[node][i];
+            var parents = b.parents.iterator(.{});
+            while (parents.next()) |j| at = @max(at, l.blocks[j].ready[node]);
+            b.ready[node] = at;
+        }
+    }
+    fn submit(t: *const Trace, next: *usize, until: usize) void {
+        while (next.* < t.offered) {
+            const id = next.*;
+            const at = id * end * 1000 / t.offered;
+            if (at > until) break;
+            net.send(t.origins[id], id, at, size(id));
+            next.* += 1;
+        }
+    }
+    fn simulate(l: *Ledger, t: *const Trace, dag: bool, priority: bool, cfg: ?nw.Config) Result {
+        const scale: usize = if (cfg != null) 1000 else 1;
+        var finish: usize = end * scale;
+        var next: usize = 0;
+        var body: usize = 0;
+        if (cfg) |c| net.reset(c);
         for (t.proposals[0..t.n], 0..) |*p, i| {
             const b = &l.blocks[i];
-            b.parents = l.tips(i, p.owner, p.time, dag);
+            const now = p.time * scale;
+            if (cfg != null) {
+                submit(t, &next, now);
+                l.refresh(p.owner, i, now);
+            }
+            b.parents = l.tips(i, p.owner, now, dag);
+            var bytes: usize = 128 + 32 * @max(1, b.parents.count());
+            const cap = if (cfg) |c| c.cap else 65536;
+            if (bytes > cap) @panic("parent list exceeds block budget");
             b.height = 1;
             b.included = .empty;
             for (&b.ready, p.lag) |*at, lag| at.* = p.time + lag;
@@ -92,26 +134,42 @@ const Ledger = struct {
                 b.included.setUnion(prev.included);
                 for (&b.ready, prev.ready) |*at, parent| at.* = @max(at.*, parent);
             }
-            for (b.ready) |at| finish = @max(finish, at);
+            if (cfg == null) for (b.ready) |at| {
+                finish = @max(finish, at);
+            };
             // Oldest submitted first. A reorg automatically restores pending IDs.
             b.len = 0;
             const pending = b.included.complement();
-            for (0..@as(usize, if (priority) 2 else 1)) |pass| {
+            pack: for (0..@as(usize, if (priority) 2 else 1)) |pass| {
                 const candidates = if (priority and pass == 0) pending.intersectWith(t.local[p.owner]) else pending;
                 var available = candidates.iterator(.{});
                 while (available.next()) |id| {
-                    if (id >= t.offered or b.len == batch) break;
-                    if (t.arrivals[p.owner][id] > p.time or b.included.isSet(id)) continue;
+                    if (id >= t.offered) break;
+                    if (cfg != null and id * end * 1000 / t.offered > now) break;
+                    const arrival = if (cfg != null) net.tx[p.owner][id] else t.arrivals[p.owner][id];
+                    if (arrival > now or b.included.isSet(id)) continue;
+                    const tx_bytes = size(id);
+                    if (bytes + tx_bytes > cap) break :pack;
+                    bytes += tx_bytes;
                     b.payload[b.len] = id;
                     b.len += 1;
                     b.included.set(id);
+                    if (cfg == null and b.len == batch) break :pack;
                 }
-                if (b.len == batch) break;
+            }
+            body += bytes;
+            if (cfg != null) net.send(p.owner, max_tx + i, now, bytes);
+        }
+        if (cfg != null) {
+            submit(t, &next, end * scale);
+            for (0..nodes) |node| {
+                l.refresh(node, t.n, nw.never);
+                for (l.blocks[0..t.n]) |*b| finish = @max(finish, b.ready[node]);
             }
         }
         var common = Transactions.full;
         for (0..nodes) |node| {
-            const heads = l.tips(t.n, node, end, dag);
+            const heads = l.tips(t.n, node, end * scale, dag);
             var local = Transactions.empty;
             var it = heads.iterator(.{});
             while (it.next()) |i| local.setUnion(l.blocks[i].included);
@@ -140,21 +198,26 @@ const Ledger = struct {
             }
         }
         common.setIntersection(seen);
-        return .{ .blocks = chosen.count(), .duplicates = duplicates, .unique = seen.count(), .common = common.count(), .drain = finish - end };
+        return .{ .blocks = chosen.count(), .duplicates = duplicates, .unique = seen.count(), .common = common.count(), .drain = (finish - end * scale + scale - 1) / scale, .body = body, .wire = if (cfg != null) net.wire else 0 };
     }
 };
 var trace: Trace = undefined;
 var ledger: Ledger = undefined;
 pub fn main() void {
-    std.debug.print("policy,seed,rate,delay_ms,mode,proposed,retained,duplicates,unique_after_sync,drain_ms,common_at_end,common_tps\n", .{});
+    std.debug.print("policy,seed,rate,delay_ms,up,down,kib,mode,proposed,retained,duplicates,unique_after_sync,drain_ms,common_at_end,common_tps,block_bytes,wire_bytes\n", .{});
     for ([_]bool{ false, true }) |priority| {
         for ([_]usize{ 400, 1600 }) |rate| {
-            for ([_]usize{ 0, 30, 80, 150 }) |delay| {
+            for ([_]usize{ 30, 80 }) |delay| {
                 for (1..21) |seed| {
                     trace.generate(seed, delay, rate);
-                    for ([_]bool{ false, true }) |dag| {
-                        const r = ledger.run(&trace, dag, priority);
-                        std.debug.print("{s},{d},{d},{d},{s},{d},{d},{d},{d},{d},{d},{d:.2}\n", .{ if (priority) "local" else "fifo", seed, rate, delay, if (dag) "dag" else "chain", trace.n, r.blocks, r.duplicates, r.unique, r.drain, r.common, @as(f64, @floatFromInt(r.common)) / seconds });
+                    for ([_]usize{ 5, 10, 100 }) |up| {
+                        for ([_]usize{ 16, 32, 64 }) |kib| {
+                            const cfg = nw.Config{ .up = up, .down = up * 2, .delay = delay, .cap = kib * 1024 };
+                            for ([_]bool{ false, true }) |dag| {
+                                const r = ledger.simulate(&trace, dag, priority, cfg);
+                                std.debug.print("{s},{d},{d},{d},{d},{d},{d},{s},{d},{d},{d},{d},{d},{d},{d:.2},{d},{d}\n", .{ if (priority) "local" else "fifo", seed, rate, delay, up, cfg.down, kib, if (dag) "dag" else "chain", trace.n, r.blocks, r.duplicates, r.unique, r.drain, r.common, @as(f64, @floatFromInt(r.common)) / seconds, r.body, r.wire });
+                            }
+                        }
                     }
                 }
             }
@@ -202,4 +265,33 @@ test "local priority fills remaining space from other nodes without duplication"
     try std.testing.expect(r.common == batch and r.duplicates == 0);
     try std.testing.expectEqual(batch, ledger.blocks[0].payload[0]);
     try std.testing.expectEqual(0, ledger.blocks[0].payload[1]);
+}
+
+test "network replay respects byte budget, parent availability and complete delivery" {
+    trace.generate(3, 80, 1600);
+    const cfg = nw.Config{ .up = 10, .down = 20, .cap = 16384, .delay = 80 };
+    const r = ledger.simulate(&trace, true, true, cfg);
+    var total: usize = 0;
+    var joined = false;
+    for (ledger.blocks[0..trace.n], 0..) |*b, i| {
+        const p = trace.proposals[i];
+        var bytes: usize = 128 + 32 * @max(1, b.parents.count());
+        for (b.payload[0..b.len]) |id| {
+            bytes += size(id);
+            try std.testing.expect(net.tx[p.owner][id] <= p.time * 1000);
+        }
+        try std.testing.expect(bytes <= cfg.cap);
+        total += bytes;
+        if (b.parents.count() > 1) joined = true;
+        for (b.ready, 0..) |at, node| {
+            try std.testing.expect(at < nw.never and at >= net.block[node][i]);
+            var it = b.parents.iterator(.{});
+            while (it.next()) |j| {
+                try std.testing.expect(j < i and ledger.blocks[j].ready[node] <= at);
+                try std.testing.expect(ledger.blocks[j].ready[p.owner] <= p.time * 1000);
+            }
+        }
+    }
+    try std.testing.expect(joined and r.body == total and r.common <= r.unique);
+    try std.testing.expectEqualDeep(r, ledger.simulate(&trace, true, true, cfg));
 }

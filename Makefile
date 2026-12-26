@@ -13,13 +13,13 @@ test: src/linux.zig
 	zig test src/main.zig -lc
 	zig test src/ledger.zig
 
-zig-out/ledger: src/ledger.zig
+zig-out/ledger: src/ledger.zig src/network.zig
 	mkdir -p zig-out
 	zig build-exe $< -O ReleaseFast -femit-bin=$@
 
 ledger: zig-out/ledger
-	./zig-out/ledger 2> ledger.csv.tmp
-	python3 summarize.py ledger.csv.tmp > summary.csv.tmp
-	mv ledger.csv.tmp ledger.csv
-	mv summary.csv.tmp summary.csv
-	cat summary.csv
+	./zig-out/ledger 2> network.csv.tmp
+	python3 summarize.py network.csv.tmp > network_summary.csv.tmp
+	mv network.csv.tmp network.csv
+	mv network_summary.csv.tmp network_summary.csv
+	cat network_summary.csv
