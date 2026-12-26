@@ -28,9 +28,11 @@ pub const Network = struct {
     tx: [nodes][max_tx]u32,
     block: [nodes][limit]u32,
     wire: usize,
+    slow: ?usize,
 
     pub fn reset(net: *Network, cfg: Config) void {
         net.cfg = cfg;
+        net.slow = null;
         net.upload = @splat(0);
         net.download = @splat(0);
         net.wire = 0;
@@ -51,7 +53,7 @@ pub const Network = struct {
         net.record(src, id, time);
         const bytes = body + 24 + 40 * ((body + 24 + 1459) / 1460);
         net.wire += bytes * (nodes - 1);
-        net.upload[src] = @max(time, net.upload[src]) + duration(bytes * (nodes - 1), net.cfg.up);
+        net.upload[src] = @max(time, net.upload[src]) + duration(bytes * (nodes - 1), if (net.slow == src) 5 else net.cfg.up);
         for (0..nodes) |dest| {
             if (src == dest) continue;
             // Stable pair-specific propagation and independent message jitter.
@@ -77,7 +79,7 @@ pub const Network = struct {
             const q = &links[src];
             const msg = q.queue[q.head];
             q.head += 1;
-            net.download[dest] = @max(first, net.download[dest]) + duration(msg.bytes, net.cfg.down);
+            net.download[dest] = @max(first, net.download[dest]) + duration(msg.bytes, if (net.slow == dest) 10 else net.cfg.down);
             net.record(dest, msg.id, net.download[dest]);
         }
     }

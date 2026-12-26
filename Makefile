@@ -12,6 +12,7 @@ zig-out/fastbc: src/main.zig src/linux.zig
 test: src/linux.zig
 	zig test src/main.zig -lc
 	zig test src/ledger.zig
+	zig test src/settlement.zig
 
 zig-out/ledger: src/ledger.zig src/network.zig
 	mkdir -p zig-out
@@ -23,3 +24,14 @@ ledger: zig-out/ledger
 	mv network.csv.tmp network.csv
 	mv network_summary.csv.tmp network_summary.csv
 	cat network_summary.csv
+
+.PHONY: settlement
+zig-out/settlement: src/settlement.zig src/network.zig src/ledger.zig
+	mkdir -p zig-out
+	zig build-exe $< -O ReleaseFast -femit-bin=$@
+
+settlement: zig-out/settlement
+	./zig-out/settlement 2> settlement.csv.tmp
+	python3 settlement_summary.py settlement.csv.tmp > settlement_summary.csv.tmp
+	mv settlement.csv.tmp settlement.csv
+	mv settlement_summary.csv.tmp settlement_summary.csv
