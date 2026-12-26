@@ -22,7 +22,7 @@ with open(sys.argv[1]) as stream:
 
 grid = list(product(("fifo","local"), (400,1600), (30,80), (5,10,100), (16,32,64)))
 assert set(groups) == set(grid)
-print("policy,input_tps,delay_ms,up_mbps,down_mbps,kib,chain_tps,dag_tps,gain_pct,delta_tps,ci95_low,ci95_high,dag_dup_pct,chain_drain_ms,dag_drain_ms,chain_mean_block_kib,dag_mean_block_kib,chain_load_pct,dag_load_pct")
+print("policy,input_tps,delay_ms,up_mbps,down_mbps,kib,chain_tps,dag_tps,gain_pct,delta_tps,ci95_low,ci95_high,dag_dup_pct,chain_drain_ms,dag_drain_ms,chain_mean_block_kib,dag_mean_block_kib,chain_load_pct,dag_load_pct,chain_bytes_per_tx,dag_bytes_per_tx,bytes_saved_pct")
 for key in grid:
     policy,rate,delay,up,kib = key
     pairs = groups[key]
@@ -41,4 +41,12 @@ for key in grid:
     for metric in (lambda r:r["drain_ms"], lambda r:r["block_bytes"]/r["proposed"]/1024,
                    lambda r:100*r["wire_bytes"]*8/(8*20*up*1e6)):
         metrics.extend(mean(map(metric,rows)) for rows in (chain,dag))
-    print(policy,rate,delay,up,2*up,kib,*(f"{v:.2f}" for v in metrics),sep=",")
+    # Pool the 20 runs before division so each common transaction has equal weight.
+    def bytes_per_tx(rows):
+        count = sum(r["common_at_end"] for r in rows)
+        return sum(r["wire_bytes"] for r in rows) / count if count else None
+
+    a_bytes, b_bytes = map(bytes_per_tx, (chain, dag))
+    saved = 100 * (1 - b_bytes / a_bytes) if a_bytes and b_bytes else None
+    metrics.extend((a_bytes, b_bytes, saved))
+    print(policy,rate,delay,up,2*up,kib,*(f"{v:.2f}" if v is not None else "" for v in metrics),sep=",")

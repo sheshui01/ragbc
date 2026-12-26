@@ -1,6 +1,8 @@
 # FastBC 账本吞吐量对照实验
 
 运行 `make test` 和 `make ledger`（Linux、Zig 0.17.1、Python 3）。网络模型在 src/network.zig，账本与实验配置在 src/ledger.zig。network.csv 是原始数据，network_summary.csv 是配对汇总。每组 20 个种子，两种协议使用同一条交易和出块轨迹。72 组共 2880 次模拟。
+每笔交易对应的字节数（chain_bytes_per_tx 和 dag_bytes_per_tx）用 20 次模拟生成的全网字节总数除以共同收录交易总数。bytes_saved_pct 表示相对单链的单位降幅，负值表示增加。仅更新统计可运行 `python3 summarize.py network.csv > network_summary.csv`。
+
 
 ## 网络与协议
 
