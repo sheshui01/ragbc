@@ -3,11 +3,11 @@ const nw = @import("network.zig");
 const nodes = nw.nodes;
 var net: nw.Network = undefined;
 const max_payload = 65536 / 200;
-pub fn size(id: usize) usize {
+fn size(id: usize) usize {
     return 200 + std.hash.Wyhash.hash(42, std.mem.asBytes(&id)) % 401;
 }
 
-pub const seconds = 20;
+const seconds = 20;
 const end = seconds * 1000;
 const limit = nw.limit;
 const batch = 64;
@@ -23,7 +23,7 @@ const Random = struct {
     }
 };
 const Proposal = struct { time: usize, owner: usize, lag: [nodes]usize };
-pub const Trace = struct {
+const Trace = struct {
     proposals: [limit]Proposal,
     n: usize,
     local: [nodes]Transactions = @splat(.empty),
@@ -31,7 +31,7 @@ pub const Trace = struct {
     arrivals: [nodes][max_tx]u32,
     offered: usize,
 
-    pub fn generate(t: *Trace, seed: usize, delay: usize, rate: usize) void {
+    fn generate(t: *Trace, seed: usize, delay: usize, rate: usize) void {
         var rng = Random{ .state = seed };
         t.n = 0;
         for (0..end) |ms| {

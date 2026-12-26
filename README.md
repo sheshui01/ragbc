@@ -1,18 +1,5 @@
 # FastBC 账本吞吐量对照实验
 
-## 第二阶段：冲突、确认和紧凑传播
-
-运行 `make test` 和 `make settlement`。原实验仍用 `make ledger`。两阶段不能将 TPS 直接混用。扩展实现位于 src/settlement.zig，复用 src/ledger.zig 的轨迹与 src/network.zig 的网络。可运行 `python3 settlement_summary.py settlement.csv > check.csv` 并用 `cmp check.csv settlement_summary.csv` 校验汇总。
-
-- 交易是一次性单位输入，编号从 0 开始。每组 20 笔里最后两笔向不同接收人争用同一输入。每轮 32,000 个请求、30,400 个输入。已知冲突不打包，合并时首次有效支付获胜，重复不记账，输出不在本轮继续消费。conflicts 仅计最终头部历史中实际进入块、执行时落败的不同请求。
-- 两种结构共同使用最高可用头部，同高以提议者和本地序号的确定性散列破平。同一节点同一时刻收到的块批量处理。主父历史在前，随后按高度及散列加入未见侧支，最后执行本块。DAG 不自动收录末尾未引用的其他叶块。每次回放检查所有节点最终头部相同，另用不依赖状态缓存的有序回放检查支付、已花费输入和总量。
-- 头部沿主父回退 k 步的状态视作本地确认。confirmed 计 20 秒时八节点均确认、随后收尾期一直未退出的交易。撤回率按截止前曾确认过的节点与交易组合为分母，分子是其中曾离开确认集合的组合，含收尾期。p95_us 和 p99_us 是成功样本从提交至八节点都持续确认的最近秩分位数，汇总取非空运行均值，nonempty 标出样本轮数。node0 与 others 为截止时本地确认计数，后者为七节点合计，汇总转为每节点 TPS。
-- full 发送完整块。compact 发送头部和每笔 8 B 唯一标识，保留完整交易广播，等待已发出但未到达的交易。未实现碰撞处理、额外请求或丢包。misses 计块送达时尚缺的引用，本轮均为零。weak 将节点 0 限至 5/10 Mbps，pause 在第 6 至第 10 秒暂停节点 0 的出块及区块处理，保留网络收发。均非拜占庭故障。
-- 80 ms 标称延迟、1,600 笔/秒、20 个种子。常规组上行 10 或 100 Mbps，区块 32 或 64 KiB，策略 fifo 或 local，完整或紧凑传播。受限节点固定 100 Mbps、32 KiB、local，分别测试两种传播。共 800 次运行，深度 2、6 共用每条轨迹。settlement.csv 含 1,600 行，settlement_summary.csv 含 40 组。delta、lo、hi 分别为 DAG 减单链的平均确认 TPS 差及配对 95% t 区间。
-- 100 Mbps、32 KiB、local、compact、深度 6 下，单链 735.12 TPS，DAG 1,399.44 TPS。仅换 FIFO 后差值缩至 0.12 TPS。weak、full 时深度 6 的 DAG 撤回率 0.1505%，高于单链的 0.0730%。实验不是比特币主网性能或安全等价证明。
-
-## 第一阶段：共同收录
-
 运行 `make test` 和 `make ledger`（Linux、Zig 0.17.1、Python 3）。网络模型在 src/network.zig，账本与实验配置在 src/ledger.zig。network.csv 是原始数据，network_summary.csv 是配对汇总。每组 20 个种子，两种协议使用同一条交易和出块轨迹。72 组共 2880 次模拟。
 每笔交易对应的字节数（chain_bytes_per_tx 和 dag_bytes_per_tx）用 20 次模拟生成的全网字节总数除以共同收录交易总数。bytes_saved_pct 表示相对单链的单位降幅，负值表示增加。仅更新统计可运行 `python3 summarize.py network.csv > network_summary.csv`。
 
