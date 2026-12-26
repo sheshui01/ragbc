@@ -1,5 +1,6 @@
 const std = @import("std");
 const nw = @import("network.zig");
+const summarize = @import("summarize.zig");
 const nodes = nw.nodes;
 var net: nw.Network = undefined;
 const max_payload = 65536 / 200;
@@ -203,8 +204,26 @@ const Ledger = struct {
 };
 var trace: Trace = undefined;
 var ledger: Ledger = undefined;
-pub fn main() void {
-    std.debug.print("policy,seed,rate,delay_ms,up,down,kib,mode,proposed,retained,duplicates,unique_after_sync,drain_ms,common_at_end,common_tps,block_bytes,wire_bytes\n", .{});
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var raw_out: ?[]const u8 = null;
+    var summary_out: ?[]const u8 = null;
+
+    var ai: usize = 1;
+    while (ai < args.len) : (ai += 1) {
+        if (std.mem.eql(u8, args[ai], "--out") and ai + 2 < args.len) {
+            raw_out = args[ai + 1];
+            summary_out = args[ai + 2];
+            ai += 2;
+        }
+    }
+
+    var raw_buf: std.ArrayList(u8) = .empty;
+    defer raw_buf.deinit(init.gpa);
+
+    try raw_buf.appendSlice(init.gpa, "policy,seed,rate,delay_ms,up,down,kib,mode,proposed,retained,duplicates,unique_after_sync,drain_ms,common_at_end,common_tps,block_bytes,wire_bytes\n");
     for ([_]bool{ false, true }) |priority| {
         for ([_]usize{ 400, 1600 }) |rate| {
             for ([_]usize{ 30, 80 }) |delay| {
@@ -215,13 +234,41 @@ pub fn main() void {
                             const cfg = nw.Config{ .up = up, .down = up * 2, .delay = delay, .cap = kib * 1024 };
                             for ([_]bool{ false, true }) |dag| {
                                 const r = ledger.simulate(&trace, dag, priority, cfg);
-                                std.debug.print("{s},{d},{d},{d},{d},{d},{d},{s},{d},{d},{d},{d},{d},{d},{d:.2},{d},{d}\n", .{ if (priority) "local" else "fifo", seed, rate, delay, up, cfg.down, kib, if (dag) "dag" else "chain", trace.n, r.blocks, r.duplicates, r.unique, r.drain, r.common, @as(f64, @floatFromInt(r.common)) / seconds, r.body, r.wire });
+                                try raw_buf.print(init.gpa, "{s},{d},{d},{d},{d},{d},{d},{s},{d},{d},{d},{d},{d},{d},{d:.2},{d},{d}\n", .{
+                                    if (priority) "local" else "fifo",
+                                    seed,
+                                    rate,
+                                    delay,
+                                    up,
+                                    cfg.down,
+                                    kib,
+                                    if (dag) "dag" else "chain",
+                                    trace.n,
+                                    r.blocks,
+                                    r.duplicates,
+                                    r.unique,
+                                    r.drain,
+                                    r.common,
+                                    @as(f64, @floatFromInt(r.common)) / seconds,
+                                    r.body,
+                                    r.wire,
+                                });
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (raw_out != null and summary_out != null) {
+        const summary = try summarize.summarizeBytes(init.gpa, raw_buf.items);
+        defer init.gpa.free(summary);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = raw_out.?, .data = raw_buf.items });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = summary_out.?, .data = summary });
+        try std.Io.File.stdout().writeStreamingAll(io, summary);
+    } else {
+        try std.Io.File.stdout().writeStreamingAll(io, raw_buf.items);
     }
 }
 

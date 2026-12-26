@@ -1,5 +1,4 @@
 const std = @import("std");
-const c = @import("linux.zig");
 
 const nodes = 4;
 const count = 256;
@@ -104,12 +103,31 @@ const Schedule = struct {
     }
 };
 
+// Pure-Zig sense-reversing atomic barrier (zero libc dependency).
+const Barrier = struct {
+    arrived: std.atomic.Value(u32) = .init(0),
+    phase: std.atomic.Value(u32) = .init(0),
+    total: u32,
+
+    fn wait(self: *Barrier) void {
+        const p = self.phase.load(.acquire);
+        if (self.arrived.fetchAdd(1, .acq_rel) + 1 == self.total) {
+            self.arrived.store(0, .release);
+            self.phase.store(p +% 1, .release);
+        } else {
+            while (self.phase.load(.acquire) == p) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+};
+
 const workers = 4;
 const Pool = struct {
     schedule: *const Schedule,
     state: *State,
     txs: []const Tx,
-    barrier: c.pthread_barrier_t = undefined,
+    barrier: Barrier = .{ .total = workers },
 
     fn run(self: *Pool, rank: usize) void {
         const s = self.schedule;
@@ -118,13 +136,11 @@ const Pool = struct {
             const n = s.offsets[l + 1] - start;
             for (s.ids[start + n * rank / workers .. start + n * (rank + 1) / workers]) |id|
                 self.state.apply(self.txs[id], id);
-            _ = c.pthread_barrier_wait(&self.barrier);
+            self.barrier.wait();
         }
     }
 
     fn execute(self: *Pool) void {
-        if (c.pthread_barrier_init(&self.barrier, null, workers) != 0) @panic("barrier init");
-        defer _ = c.pthread_barrier_destroy(&self.barrier);
         var threads: [workers - 1]std.Thread = undefined;
         for (&threads, 1..) |*t, i| t.* = std.Thread.spawn(.{}, run, .{ self, i }) catch @panic("thread spawn");
         self.run(0);
@@ -132,10 +148,8 @@ const Pool = struct {
     }
 };
 
-fn now() u64 {
-    var ts: c.struct_timespec = undefined;
-    if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0) @panic("clock");
-    return @intCast(ts.tv_sec * 1000000000 + ts.tv_nsec);
+fn nowNs(io: std.Io) i96 {
+    return std.Io.Clock.awake.now(io).toNanoseconds();
 }
 
 var graph: Graph = undefined;
@@ -159,39 +173,152 @@ fn verify(a: *const State, b: *const State) !void {
     if (sum != accounts * 100) return error.MoneySupply;
 }
 
-pub fn main() !void {
+const Row = struct {
+    delay_ms: usize,
+    mode: []const u8,
+    blocks: usize,
+    attempts: usize,
+    accepted: usize,
+    levels: usize,
+    plan_us: u64,
+    execute_us: u64,
+};
+
+fn measureAll(io: std.Io, out: *[9]Row) !void {
+    var ids: [count]usize = undefined;
+    var idx: usize = 0;
+    for ([_]usize{ 0, 30, 80 }) |delay| {
+        for ([_]bool{ false, true }) |dag| {
+            build(&graph, delay, dag);
+            const n = order(&graph, dag, &ids);
+            serial = .{};
+            const start = nowNs(io);
+            for (ids[0..n]) |b| {
+                for (b * batch..(b + 1) * batch) |i| serial.apply(txs[i], i);
+            }
+            const elapsed: u64 = @intCast(@divTrunc(nowNs(io) - start, 1000));
+            const ok = std.mem.count(bool, &serial.accepted, &.{true});
+            out[idx] = .{
+                .delay_ms = delay,
+                .mode = if (dag) "dag" else "chain",
+                .blocks = n,
+                .attempts = n * batch,
+                .accepted = ok,
+                .levels = 0,
+                .plan_us = 0,
+                .execute_us = elapsed,
+            };
+            idx += 1;
+            if (!dag) continue;
+            parallel = .{};
+            var pool = Pool{ .schedule = &schedule, .state = &parallel, .txs = &txs };
+            const t = nowNs(io);
+            schedule.plan(&txs);
+            const u = nowNs(io);
+            pool.execute();
+            const v = nowNs(io);
+            try verify(&serial, &parallel);
+            out[idx] = .{
+                .delay_ms = delay,
+                .mode = "dual",
+                .blocks = n,
+                .attempts = n * batch,
+                .accepted = ok,
+                .levels = schedule.levels,
+                .plan_us = @intCast(@divTrunc(u - t, 1000)),
+                .execute_us = @intCast(@divTrunc(v - u, 1000)),
+            };
+            idx += 1;
+        }
+    }
+}
+
+fn median10(vals: *[10]u64) f64 {
+    std.mem.sort(u64, vals, {}, std.sort.asc(u64));
+    return @as(f64, @floatFromInt(vals[4] + vals[5])) / 2.0;
+}
+
+fn formatMedian(buf: []u8, v: f64) ![]const u8 {
+    if (v == @trunc(v)) {
+        return std.fmt.bufPrint(buf, "{d}", .{@as(u64, @intFromFloat(v))});
+    }
+    return std.fmt.bufPrint(buf, "{d:.1}", .{v});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var bench_mode = false;
+    var out_path: ?[]const u8 = null;
+    var ai: usize = 1;
+    while (ai < args.len) : (ai += 1) {
+        if (std.mem.eql(u8, args[ai], "--bench")) {
+            bench_mode = true;
+        } else if (std.mem.eql(u8, args[ai], "--out") and ai + 1 < args.len) {
+            ai += 1;
+            out_path = args[ai];
+        }
+    }
+
     generate(17, accounts);
     // Touch scheduler storage before timing any delay.
     schedule.plan(&txs);
     var warm = Pool{ .schedule = &schedule, .state = &parallel, .txs = &txs };
     parallel = .{};
     warm.execute();
-    var ids: [count]usize = undefined;
-    std.debug.print("delay_ms,mode,blocks,attempts,accepted,levels,plan_us,execute_us\n", .{});
-    for ([_]usize{ 0, 30, 80 }) |delay| {
-        for ([_]bool{ false, true }) |dag| {
-            build(&graph, delay, dag);
-            const n = order(&graph, dag, &ids);
-            serial = .{};
-            const start = now();
-            for (ids[0..n]) |b| {
-                for (b * batch..(b + 1) * batch) |i| serial.apply(txs[i], i);
+
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(init.gpa);
+
+    if (!bench_mode) {
+        var rows: [9]Row = undefined;
+        try measureAll(io, &rows);
+        try out_buf.appendSlice(init.gpa, "delay_ms,mode,blocks,attempts,accepted,levels,plan_us,execute_us\n");
+        for (rows) |r| {
+            try out_buf.print(init.gpa, "{d},{s},{d},{d},{d},{d},{d},{d}\n", .{
+                r.delay_ms, r.mode, r.blocks, r.attempts, r.accepted, r.levels, r.plan_us, r.execute_us,
+            });
+        }
+    } else {
+        // Discard first trial, then take median of 10 trials (matching former bench.py).
+        var dummy: [9]Row = undefined;
+        try measureAll(io, &dummy);
+
+        var trials: [10][9]Row = undefined;
+        for (0..10) |t| try measureAll(io, &trials[t]);
+
+        try out_buf.appendSlice(init.gpa, "delay_ms,mode,blocks,attempts,accepted,levels,plan_us,execute_us,total_us\n");
+        for (0..9) |ri| {
+            var plans: [10]u64 = undefined;
+            var execs: [10]u64 = undefined;
+            var totals: [10]u64 = undefined;
+            for (0..10) |t| {
+                plans[t] = trials[t][ri].plan_us;
+                execs[t] = trials[t][ri].execute_us;
+                totals[t] = plans[t] + execs[t];
             }
-            const elapsed = now() - start;
-            const ok = std.mem.count(bool, &serial.accepted, &.{true});
-            std.debug.print("{d},{s},{d},{d},{d},0,0,{d}\n", .{ delay, if (dag) "dag" else "chain", n, n * batch, ok, elapsed / 1000 });
-            if (!dag) continue;
-            parallel = .{};
-            var pool = Pool{ .schedule = &schedule, .state = &parallel, .txs = &txs };
-            const t = now();
-            schedule.plan(&txs);
-            const u = now();
-            pool.execute();
-            const v = now();
-            try verify(&serial, &parallel);
-            std.debug.print("{d},dual,{d},{d},{d},{d},{d},{d}\n", .{ delay, n, n * batch, ok, schedule.levels, (u - t) / 1000, (v - u) / 1000 });
+            const r = trials[0][ri];
+            var b1: [32]u8 = undefined;
+            var b2: [32]u8 = undefined;
+            var b3: [32]u8 = undefined;
+            try out_buf.print(init.gpa, "{d},{s},{d},{d},{d},{d},{s},{s},{s}\n", .{
+                r.delay_ms,
+                r.mode,
+                r.blocks,
+                r.attempts,
+                r.accepted,
+                r.levels,
+                try formatMedian(&b1, median10(&plans)),
+                try formatMedian(&b2, median10(&execs)),
+                try formatMedian(&b3, median10(&totals)),
+            });
         }
     }
+
+    if (out_path) |p| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = out_buf.items });
+    }
+    try std.Io.File.stdout().writeStreamingAll(io, out_buf.items);
 }
 
 test "zero delay produces one chain in both modes" {
